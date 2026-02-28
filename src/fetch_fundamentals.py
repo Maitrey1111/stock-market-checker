@@ -6,6 +6,7 @@ import logging
 import os
 import pandas as pd
 import numpy as np
+import concurrent.futures
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -26,20 +27,98 @@ def fetch_tickers_from_db(db_path):
 
 def init_fundamentals_table(db_path):
     conn = sqlite3.connect(db_path)
+    # Added new columns for Sales, Dividend, and Tax metrics
     conn.execute('''
         CREATE TABLE IF NOT EXISTS fundamentals (
             Ticker TEXT PRIMARY KEY,
             SharesOutstanding REAL,
             CurrentPrice REAL,
-            MarketCap REAL
+            MarketCap REAL,
+            SalesValue REAL,
+            SalesPerc REAL,
+            DividendValue REAL,
+            DividendPerc REAL,
+            TaxValue REAL,
+            TaxPerc REAL
         )
     ''')
     conn.commit()
     conn.close()
 
-def fetch_and_save_fundamentals(tickers, db_path, batch_size=50):
+def _fetch_single_fundamental(ticker):
+    """Helper function to fetch fundamentals for a single ticker."""
+    try:
+        stock = yf.Ticker(ticker)
+        
+        # Primary attributes
+        fast_info = stock.fast_info
+        shares_outstanding = getattr(fast_info, 'shares', None)
+        current_price = getattr(fast_info, 'last_price', None)
+        
+        info = stock.info
+        
+        if shares_outstanding is None or pd.isna(shares_outstanding) or current_price is None or pd.isna(current_price):
+            shares_outstanding = info.get('sharesOutstanding', shares_outstanding)
+            current_price = info.get('currentPrice', info.get('previousClose', current_price))
+            
+        if shares_outstanding and current_price and pd.notna(shares_outstanding) and pd.notna(current_price):
+            market_cap = shares_outstanding * current_price
+            
+            # Additional Metrics Extraction
+            sales_value = info.get('totalRevenue', None)
+            sales_perc = info.get('revenueGrowth', None)
+            
+            dividend_value = info.get('dividendRate', None)
+            dividend_perc = info.get('dividendYield', None)
+            
+            tax_value = None
+            tax_perc = None
+            
+            # Attempt to extract Tax Provision from income statement (Requires heavier network load)
+            try:
+                income_stmt = stock.income_stmt
+                if not income_stmt.empty:
+                    # Get the most recent annual column
+                    recent_annual = income_stmt.columns[0]
+                    
+                    if 'Tax Provision' in income_stmt.index and 'Pretax Income' in income_stmt.index:
+                        tax_prov = income_stmt.loc['Tax Provision', recent_annual]
+                        pretax_inc = income_stmt.loc['Pretax Income', recent_annual]
+                        
+                        if pd.notna(tax_prov):
+                            tax_value = float(tax_prov)
+                        if pd.notna(tax_prov) and pd.notna(pretax_inc) and pretax_inc != 0:
+                            tax_perc = float(tax_prov / pretax_inc)
+            except Exception as inner_e:
+                logging.debug(f"Could not extract tax data for {ticker}: {inner_e}")
+            
+            # Random delay inside thread to respect rate limits
+            time.sleep(random.uniform(0.5, 1.5))
+            
+            data = {
+                'Ticker': ticker,
+                'SharesOutstanding': float(shares_outstanding),
+                'CurrentPrice': float(current_price),
+                'MarketCap': float(market_cap),
+                'SalesValue': float(sales_value) if sales_value else None,
+                'SalesPerc': float(sales_perc) if sales_perc else None,
+                'DividendValue': float(dividend_value) if dividend_value else None,
+                'DividendPerc': float(dividend_perc) if dividend_perc else None,
+                'TaxValue': tax_value,
+                'TaxPerc': tax_perc
+            }
+            return {"status": "success", "data": data, "ticker": ticker}
+        else:
+            time.sleep(random.uniform(0.5, 1.5))
+            return {"status": "skipped", "data": None, "ticker": ticker, "details": "Missing core data (Shares or Price)"}
+            
+    except Exception as e:
+        logging.error(f"Failed to fetch fundamentals for {ticker}: {e}")
+        time.sleep(random.uniform(0.5, 1.5))
+        return {"status": "error", "data": None, "ticker": ticker, "details": str(e)}
+
+def fetch_and_save_fundamentals(tickers, db_path, batch_size=60, max_threads=3):
     conn = sqlite3.connect(db_path)
-    # Enable WAL for better concurrency
     conn.execute('PRAGMA journal_mode=WAL;')
     
     total_tickers = len(tickers)
@@ -54,59 +133,48 @@ def fetch_and_save_fundamentals(tickers, db_path, batch_size=50):
         
         logging.info(f"Processing fundamental batch {i//batch_size + 1}, tickers {i} to {min(i+batch_size, total_tickers)}")
         
-        for ticker in batch:
-            try:
-                stock = yf.Ticker(ticker)
-                
-                # We prioritize fast_info to save time and API calls
-                fast_info = stock.fast_info
-                shares_outstanding = getattr(fast_info, 'shares', None)
-                current_price = getattr(fast_info, 'last_price', None)
-                
-                # Missing or NaN values? Let's fallback to info
-                if shares_outstanding is None or pd.isna(shares_outstanding) or current_price is None or pd.isna(current_price):
-                    info = stock.info
-                    shares_outstanding = info.get('sharesOutstanding', shares_outstanding)
-                    current_price = info.get('currentPrice', info.get('previousClose', current_price))
-                
-                if shares_outstanding and current_price and pd.notna(shares_outstanding) and pd.notna(current_price):
-                    market_cap = shares_outstanding * current_price
-                    batch_data.append({
-                        'Ticker': ticker,
-                        'SharesOutstanding': float(shares_outstanding),
-                        'CurrentPrice': float(current_price),
-                        'MarketCap': float(market_cap)
-                    })
-                    success_count += 1
-                else:
-                    logging.warning(f"Missing fundamental data for {ticker}. Shares: {shares_outstanding}, Price: {current_price}")
-                    skipped_count += 1
-                    
-            except Exception as e:
-                logging.error(f"Failed to fetch fundamentals for {ticker}: {e}")
-                failed_count += 1
-                
-            # Random delay 0.5 to 1.5s (fast_info is lighter but we still want to avoid bans)
-            time.sleep(random.uniform(0.5, 1.5))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_threads) as executor:
+            future_to_ticker = {executor.submit(_fetch_single_fundamental, ticker): ticker for ticker in batch}
             
-            processed += 1
-            if processed % 10 == 0:
-                logging.info(f"Progress: {processed}/{total_tickers}")
+            for future in concurrent.futures.as_completed(future_to_ticker):
+                result = future.result()
+                
+                if result["status"] == "success":
+                    batch_data.append(result["data"])
+                    success_count += 1
+                elif result["status"] == "skipped":
+                    logging.debug(f"Skipped {result['ticker']}: {result['details']}")
+                    skipped_count += 1
+                else:
+                    failed_count += 1
+                    
+                processed += 1
+                if processed % 15 == 0:
+                    logging.info(f"Progress: {processed}/{total_tickers}")
 
         if batch_data:
             try:
-                # Manual UPSERT because SQLite REPLACE depends on Primary Key
-                # and doesn't play perfectly with standard pd.to_sql out of the box
                 cursor = conn.cursor()
                 for record in batch_data:
                     cursor.execute('''
-                        INSERT INTO fundamentals (Ticker, SharesOutstanding, CurrentPrice, MarketCap)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO fundamentals (Ticker, SharesOutstanding, CurrentPrice, MarketCap, 
+                                                  SalesValue, SalesPerc, DividendValue, DividendPerc, TaxValue, TaxPerc)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(Ticker) DO UPDATE SET
                             SharesOutstanding=excluded.SharesOutstanding,
                             CurrentPrice=excluded.CurrentPrice,
-                            MarketCap=excluded.MarketCap
-                    ''', (record['Ticker'], record['SharesOutstanding'], record['CurrentPrice'], record['MarketCap']))
+                            MarketCap=excluded.MarketCap,
+                            SalesValue=excluded.SalesValue,
+                            SalesPerc=excluded.SalesPerc,
+                            DividendValue=excluded.DividendValue,
+                            DividendPerc=excluded.DividendPerc,
+                            TaxValue=excluded.TaxValue,
+                            TaxPerc=excluded.TaxPerc
+                    ''', (
+                        record['Ticker'], record['SharesOutstanding'], record['CurrentPrice'], record['MarketCap'],
+                        record['SalesValue'], record['SalesPerc'], record['DividendValue'], record['DividendPerc'],
+                        record['TaxValue'], record['TaxPerc']
+                    ))
                 conn.commit()
                 logging.info(f"Saved {len(batch_data)} rows for batch.")
             except Exception as e:
@@ -114,7 +182,6 @@ def fetch_and_save_fundamentals(tickers, db_path, batch_size=50):
 
     conn.close()
     
-    # Print summary logging table
     logging.info("\n" + "=" * 40)
     logging.info("FUNDAMENTAL DATA FETCH SUMMARY")
     logging.info(f"Total Tickers Processed: {total_tickers}")
@@ -126,7 +193,7 @@ def fetch_and_save_fundamentals(tickers, db_path, batch_size=50):
     return success_count, skipped_count, failed_count
 
 def main():
-    logging.info("Starting Day 3: Fundamental Data & Outstanding Shares Fetch Engine")
+    logging.info("Starting Day 3 (Multi-Threaded): Fundamental Data & Extra Metrics Engine")
     db_path = get_db_path()
     tickers = fetch_tickers_from_db(db_path)
     
@@ -136,11 +203,8 @@ def main():
         
     logging.info(f"Found {len(tickers)} tickers to process for fundamentals.")
     
-    # Initialize the fundamentals table
     init_fundamentals_table(db_path)
-    
-    # Call the fetching logic
-    fetch_and_save_fundamentals(tickers, db_path)
+    fetch_and_save_fundamentals(tickers, db_path, max_threads=3)
 
 if __name__ == "__main__":
     main()
