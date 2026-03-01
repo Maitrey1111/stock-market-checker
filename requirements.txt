@@ -2,3 +2,6 @@ pandas
 requests
 yfinance
 SQLAlchemy
+scipy
+tqdm
+openpyxl

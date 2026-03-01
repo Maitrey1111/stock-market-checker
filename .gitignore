@@ -210,4 +210,5 @@ __marimo__/
 data/
 day-wise plan/
 plan/
+results/
 *.db
